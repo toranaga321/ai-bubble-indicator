@@ -1,0 +1,301 @@
+import os
+import re
+import pandas as pd
+import yfinance as yf
+import matplotlib.pyplot as plt
+from datetime import date, datetime, timedelta
+from dotenv import load_dotenv, find_dotenv
+
+
+# ===========================================================
+# ENV CONFIGURATION (robust, tidy)
+# ===========================================================
+
+def _strip_inline_comment(value: str | None) -> str | None:
+    """Return the string without an inline '#' comment, trimmed; None stays None."""
+    if value is None:
+        return None
+    return value.split("#", 1)[0].strip()
+
+def _normalize_separators(s: str) -> str:
+    """Normalize separators (unicode commas/semicolons/NBSP, surrounding quotes)."""
+    s = s.replace("\uFF0C", ",").replace(";", ",").replace("\u00A0", " ")
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        s = s[1:-1]
+    return s
+
+def _parse_list_env(raw: str | None, fallback: list[str]) -> list[str]:
+    """
+    Parse a list-like env var:
+    - strip inline comments,
+    - normalize separators,
+    - split by comma or whitespace,
+    - trim tokens and drop empties.
+    """
+    if raw is None:
+        return fallback
+    cleaned = _strip_inline_comment(raw)
+    if not cleaned:
+        return fallback
+    cleaned = _normalize_separators(cleaned)
+    parts = re.split(r"[,\s]+", cleaned.strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+# Load .env (nearest upwards); override so edits are picked up on each run
+load_dotenv(find_dotenv(), override=True)
+
+MSCI_TICKER = (_strip_inline_comment(os.getenv("MSCI_TICKER")) or "URTH")
+COMP_TICKERS = _parse_list_env(os.getenv("COMP_TICKERS"), ["NVDA"])
+CHATGPT_MOMENT = (_strip_inline_comment(os.getenv("CHATGPT_MOMENT")) or "2022-11-30")
+
+# File system layout
+DATA_DIR = "Data"
+os.makedirs(DATA_DIR, exist_ok=True)
+DATA_FILE = os.path.join(DATA_DIR, "prices.csv")
+CHART_FILE = f"chart_{datetime.now().strftime('%Y-%m-%d_%H-%M')}.png"
+
+
+# ===========================================================
+# DATA FETCHING (yfinance)
+# ===========================================================
+
+def _select_price_column(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """
+    Select exactly one price series for `symbol` (prefer 'Adj Close', fallback 'Close').
+    Handles both simple and MultiIndex yfinance formats.
+    Returns a 2-column DataFrame: [Date, symbol].
+    """
+    # Simple columns
+    if not isinstance(df.columns, pd.MultiIndex):
+        col = "Adj Close" if "Adj Close" in df.columns else "Close"
+        if col not in df.columns:
+            raise KeyError("No 'Adj Close' or 'Close' column found in the downloaded data.")
+        out = df[[col]].rename(columns={col: symbol})
+        out.index = pd.to_datetime(out.index)
+        out = out.reset_index().rename(columns={"Date": "Date"})
+        out["Date"] = out["Date"].dt.date
+        return out[["Date", symbol]]
+
+    # MultiIndex (level 0: field, level 1: ticker)
+    lvl0 = df.columns.get_level_values(0)
+    field = "Adj Close" if "Adj Close" in set(lvl0) else ("Close" if "Close" in set(lvl0) else None)
+    if field is None:
+        raise KeyError("No 'Adj Close' or 'Close' field found in MultiIndex.")
+
+    series = df[field]
+    if isinstance(series, pd.DataFrame) and symbol in series.columns:
+        series = series[symbol]
+    else:
+        # Fallback: take first available column under the chosen field
+        series = series.iloc[:, 0]
+
+    series.index = pd.to_datetime(series.index)
+    out = series.to_frame(name=symbol).reset_index().rename(columns={"Date": "Date"})
+    out["Date"] = out["Date"].dt.date
+    return out[["Date", symbol]]
+
+
+def _fetch(symbol: str, start_date: date, end_date: date) -> pd.DataFrame:
+    """
+    Download historical prices for one symbol from Yahoo Finance.
+    We keep auto_adjust=False to ensure 'Adj Close' exists (yfinance changed defaults).
+    """
+    df = yf.download(
+        symbol,
+        start=start_date.isoformat(),
+        end=(end_date + timedelta(days=1)).isoformat(),  # include end date
+        progress=False,
+        auto_adjust=False,
+    )
+    if df.empty:
+        # Return an empty frame with the expected shape
+        return pd.DataFrame(columns=["Date", symbol])
+    return _select_price_column(df, symbol)
+
+
+# ===========================================================
+# UPDATE WITHOUT DUPLICATES
+# ===========================================================
+
+def update_prices(prices: pd.DataFrame, symbols: list[str], start_date: date, end_date: date) -> pd.DataFrame:
+    """
+    Update the dataset cleanly:
+      - Work with 'Date' as index for precise joins.
+      - For new symbols, fetch full range and join by Date.
+      - For existing symbols, fetch only missing dates after the last Date and combine_first.
+      - No concat => no duplicate rows; columns are filled in place.
+    """
+    # Ensure index = Date for clean updates
+    if prices.empty:
+        all_data = pd.DataFrame(index=pd.Index([], name="Date"))
+    else:
+        all_data = prices.copy()
+        if "Date" in all_data.columns:
+            all_data["Date"] = pd.to_datetime(all_data["Date"]).dt.date
+            all_data = all_data.set_index("Date")
+
+    for sym in symbols:
+        # Decide incremental vs. full for this symbol
+        if all_data.empty or sym not in all_data.columns or all_data[sym].isna().all():
+            fetch_start = start_date  # new symbol -> backfill full range
+        else:
+            last_date = all_data.index.max()
+            fetch_start = (last_date + timedelta(days=1)) if last_date else start_date
+
+        if fetch_start > end_date:
+            continue
+
+        fetched = _fetch(sym, fetch_start, end_date)
+        if fetched.empty:
+            continue
+
+        # Align fetched to Date index
+        fi = fetched.copy()
+        fi["Date"] = pd.to_datetime(fi["Date"]).dt.date
+        fi = fi.set_index("Date")
+
+        if sym not in all_data.columns:
+            all_data = all_data.join(fi[[sym]], how="outer")
+        else:
+            all_data[sym] = all_data[sym].combine_first(fi[sym])
+
+    # Sort and return with Date as a column
+    all_data = all_data.sort_index()
+    return all_data.reset_index()
+
+
+# ===========================================================
+# PORTFOLIO + PLOTTING
+# ===========================================================
+
+def _first_non_na_on_or_after(df: pd.DataFrame, sym: str, base: date) -> tuple[date | None, float | None]:
+    """
+    Find the first row >= base date where df[sym] is not NA.
+    Returns (date_found, value) or (None, None) if not found.
+    """
+    sub = df.loc[df["Date"] >= base, ["Date", sym]].dropna()
+    if sub.empty:
+        return None, None
+    row = sub.iloc[0]
+    return row["Date"], float(row[sym])
+
+def create_portfolio(df: pd.DataFrame, tickers: list[str], base_date: date, name: str = "AI_PORTFOLIO") -> pd.DataFrame:
+    """
+    Create an equal-weighted portfolio index from the given tickers.
+    Each series is normalized to 100 at the first available observation on or after `base_date`.
+    """
+    df = df.copy()
+    available = [t for t in tickers if t in df.columns]
+    if not available:
+        raise ValueError("No valid tickers found for portfolio creation.")
+
+    # Normalize each component
+    used = []
+    for sym in available:
+        d0, v0 = _first_non_na_on_or_after(df, sym, base_date)
+        if d0 is None or v0 is None or v0 == 0:
+            # Skip symbols that don't have data at/after base_date
+            continue
+        df[sym] = df[sym] / v0 * 100.0
+        used.append(sym)
+
+    if not used:
+        raise ValueError("No ticker had a valid base value at/after the base date.")
+
+    # Equal-weighted mean across available components
+    df[name] = df[used].mean(axis=1, skipna=True)
+    return df, used
+
+def normalize_msci(df: pd.DataFrame, msci_symbol: str, base_date: date) -> None:
+    """
+    Normalize the MSCI series to 100 at its first available observation on/after base_date.
+    Modifies df in place.
+    """
+    d0, v0 = _first_non_na_on_or_after(df, msci_symbol, base_date)
+    if d0 is not None and v0 not in (None, 0):
+        df[msci_symbol] = df[msci_symbol] / v0 * 100.0
+
+def plot_comparison(
+    df: pd.DataFrame,
+    msci_symbol: str,
+    portfolio_symbol: str,
+    portfolio_components: list[str],
+    chart_file: str,
+    base_date: date,
+) -> None:
+    """
+    Plot MSCI vs. the AI portfolio, save to a timestamped file, and keep styling simple/readable.
+    Legend explicitly lists tickers to make the lines self-explanatory.
+    """
+    plt.figure(figsize=(10, 6))
+
+    # MSCI line
+    if msci_symbol in df.columns:
+        plt.plot(df["Date"], df[msci_symbol], label=f"MSCI World (Proxy: {msci_symbol})", linewidth=2.0)
+
+    # Portfolio line
+    if portfolio_symbol in df.columns:
+        tickers_str = ",".join(portfolio_components)
+        plt.plot(
+            df["Date"],
+            df[portfolio_symbol],
+            label=f"AI Portfolio (Equal-weighted: {tickers_str})",
+            linewidth=2.0,
+        )
+
+    plt.title(f"AI Portfolio vs MSCI World — Indexed to 100 at {base_date.isoformat()}")
+    plt.xlabel("Date")
+    plt.ylabel("Indexed Performance (100 = Base)")
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(chart_file)
+    plt.close()
+
+
+# ===========================================================
+# MAIN
+# ===========================================================
+
+def main() -> None:
+    # Resolve symbols and dates
+    all_symbols = [MSCI_TICKER] + COMP_TICKERS
+    base_date = date.fromisoformat(CHATGPT_MOMENT)
+    end_date = date.today()
+
+    # Load existing data or start fresh
+    if os.path.exists(DATA_FILE):
+        prices = pd.read_csv(DATA_FILE, parse_dates=["Date"])
+        prices["Date"] = prices["Date"].dt.date
+    else:
+        prices = pd.DataFrame(columns=["Date"] + all_symbols)
+
+    # Ensure we have all required columns in the current frame
+    for sym in all_symbols:
+        if sym not in prices.columns:
+            prices[sym] = pd.NA
+
+    # Update prices cleanly (no duplicate rows)
+    updated = update_prices(prices, all_symbols, start_date=base_date, end_date=end_date)
+    updated.to_csv(DATA_FILE, index=False)
+    print(f"💾 Data saved to {DATA_FILE} ({len(updated)} rows, {len(updated.columns)-1} symbols)")
+
+    # Build portfolio and normalize MSCI to the same base definition
+    portfolio_df, used_components = create_portfolio(updated, COMP_TICKERS, base_date, name="AI_PORTFOLIO")
+    normalize_msci(portfolio_df, MSCI_TICKER, base_date)
+
+    # Plot with explicit legend listing of tickers
+    plot_comparison(
+        df=portfolio_df,
+        msci_symbol=MSCI_TICKER,
+        portfolio_symbol="AI_PORTFOLIO",
+        portfolio_components=used_components,
+        chart_file=CHART_FILE,
+        base_date=base_date,
+    )
+    print(f"📊 Chart saved as {CHART_FILE}")
+
+
+if __name__ == "__main__":
+    main()
