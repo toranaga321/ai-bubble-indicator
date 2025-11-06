@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+env/
+*.egg-info/
+
+# Project data & outputs
+data/
+holdings/
+downloads/
+cache/
+log/
+*.csv
+*.xlsx
+*.zip
+*.xml
+
+# OS/Editor
+.DS_Store
+.vscode/
+
+# Environment variables (niemals committen)
+.env
